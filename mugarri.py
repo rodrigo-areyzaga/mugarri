@@ -1,9 +1,9 @@
 """
-queryguard v0.1
+mugarri v0.1
 One claim: given a contract, runtime context, and a flat result set,
 did the result stay within declared cardinality, field, and row-value constraints?
 
-Single-file. Zero external dependencies. Run with: python queryguard.py
+Single-file. Zero external dependencies. Run with: python mugarri.py
 """
 
 import hashlib
@@ -857,7 +857,7 @@ CASES = [
     },
 
     # ADVER-43: duplicate authorized rows — PASS (known v0.1 limitation)
-    # queryguard does not enforce row uniqueness. Every row satisfies customer_id ==
+    # mugarri does not enforce row uniqueness. Every row satisfies customer_id ==
     # session.user_id, so all rows pass regardless of repetition. Detection requires
     # a cardinality constraint (max_rows) or a v0.2 uniqueness primitive (unique_by).
     {
@@ -1532,7 +1532,7 @@ def run_tests():
     failed = 0
     batch_idx = 0
 
-    print(f"\n{BOLD}queryguard v0.1 — test run{RESET}\n")
+    print(f"\n{BOLD}mugarri v0.1 — test run{RESET}\n")
 
     for i, case in enumerate(CASES):
         if batch_idx < len(_BATCHES) and i == _BATCHES[batch_idx][1]:

@@ -1,15 +1,17 @@
-# queryguard
+# mugarri
+
+> **Note:** This project was renamed from `queryguard` to `mugarri` as part of the Haritzarri tool family. The GitHub repository redirects automatically from the old name. No functional changes — this is a naming-only update.
 
 > Given a named operation contract, runtime context, and an observed flat result set, did the result stay within declared cardinality, field, and row-value constraints?
 
-That is the one claim. queryguard does not parse SQL, connect to databases, inspect HTTP traffic, or analyze application code. It receives a result set and a contract, and it returns a verdict.
+That is the one claim. mugarri does not parse SQL, connect to databases, inspect HTTP traffic, or analyze application code. It receives a result set and a contract, and it returns a verdict.
 
 ---
 
 ## Quick start
 
 ```
-python queryguard.py        # runs the embedded test suite (59 cases)
+python mugarri.py        # runs the embedded test suite (59 cases)
 python live_db_lab.py       # runs 9 live SQLite cases + adapter-risk demo
 ```
 
@@ -19,13 +21,13 @@ No dependencies. Python 3.10+.
 
 ## The hook position
 
-This is the most important integration decision. queryguard must sit **immediately after query execution and before any result shaping, filtering, serialization, or response mapping**.
+This is the most important integration decision. mugarri must sit **immediately after query execution and before any result shaping, filtering, serialization, or response mapping**.
 
 ```python
 cursor = conn.execute(sql, bindings)
 rows   = [dict(row) for row in cursor.fetchall()]   # convert cursor to flat dicts
 
-evidence = queryguard.run_check(contract, {
+evidence = mugarri.run_check(contract, {
     "contract_id":      "user_profile_lookup",
     "contract_version": "0.1.0",
     "params":           {"user_id": user_id},
@@ -34,12 +36,12 @@ evidence = queryguard.run_check(contract, {
 })
 
 if evidence["verdict"] != "PASS":
-    raise QueryguardViolation(evidence)
+    raise mugarriViolation(evidence)
 
 return rows   # only reaches here on PASS
 ```
 
-`UNKNOWN` is not safe to pass through. Any verdict other than `PASS` should block in test and enforce modes. If rows are shaped, filtered, or transformed before reaching `run_check()`, queryguard cannot detect violations in the discarded or modified data. The adapter-risk demo in `live_db_lab.py` shows this explicitly.
+`UNKNOWN` is not safe to pass through. Any verdict other than `PASS` should block in test and enforce modes. If rows are shaped, filtered, or transformed before reaching `run_check()`, mugarri cannot detect violations in the discarded or modified data. The adapter-risk demo in `live_db_lab.py` shows this explicitly.
 
 ---
 
@@ -168,7 +170,7 @@ Every verification produces this structure:
 
 ## Runtime modes
 
-queryguard records the `mode` value in evidence but does not enforce mode behavior internally. The caller decides what to do with the verdict:
+mugarri records the `mode` value in evidence but does not enforce mode behavior internally. The caller decides what to do with the verdict:
 
 - `observe` — log verdict and findings, do not block
 - `test` — fail test or build on FAIL or UNKNOWN
@@ -178,7 +180,7 @@ The safe default for test and enforce modes is to block on anything other than `
 
 ```python
 if evidence["verdict"] != "PASS":
-    raise QueryguardViolation(evidence)
+    raise mugarriViolation(evidence)
 ```
 
 ---
@@ -187,9 +189,9 @@ if evidence["verdict"] != "PASS":
 
 These are explicit exclusions, not oversights.
 
-**Row uniqueness.** queryguard does not enforce row uniqueness. Duplicate authorized rows produce `PASS` because every row satisfies the declared constraints. Detection requires either a `max_rows` cardinality constraint or a v0.2 `unique_by` primitive.
+**Row uniqueness.** mugarri does not enforce row uniqueness. Duplicate authorized rows produce `PASS` because every row satisfies the declared constraints. Detection requires either a `max_rows` cardinality constraint or a v0.2 `unique_by` primitive.
 
-**Adapter shaping.** queryguard only verifies what it receives. Rows shaped, filtered, or transformed before reaching `run_check()` are not verified. The integration contract is absolute: queryguard must sit immediately after query execution and before any result shaping, filtering, serialization, or response mapping.
+**Adapter shaping.** mugarri only verifies what it receives. Rows shaped, filtered, or transformed before reaching `run_check()` are not verified. The integration contract is absolute: mugarri must sit immediately after query execution and before any result shaping, filtering, serialization, or response mapping.
 
 **Multi-row evidence hashes.** Row order affects `evidence_hash`. The same logical result set in different orders produces different hashes. Use a deterministic `ORDER BY` clause in queries when reproducible hashes are required.
 
@@ -212,7 +214,7 @@ These are explicit exclusions, not oversights.
 ## Test suite
 
 ```
-python queryguard.py
+python mugarri.py
 ```
 
 59 cases across five batches:

@@ -1,8 +1,8 @@
 """
-queryguard live DB lab
-Validates queryguard against real SQLite queries.
+mugarri live DB lab
+Validates mugarri against real SQLite queries.
 
-Run from the same directory as queryguard.py:
+Run from the same directory as mugarri.py:
     python live_db_lab.py
 """
 
@@ -11,7 +11,7 @@ import sys
 import os
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import queryguard as qg
+import mugarri as qg
 
 GREEN  = "\033[92m"
 RED    = "\033[91m"
@@ -83,10 +83,10 @@ def checked_query(conn: sqlite3.Connection,
                   sql: str,
                   bindings: tuple = ()) -> tuple[dict, list[dict]]:
     """
-    Execute SQL, convert rows to flat dicts, run queryguard.
+    Execute SQL, convert rows to flat dicts, run mugarri.
     Returns (evidence, rows).
 
-    queryguard sees the raw cursor output — no shaping, no filtering.
+    mugarri sees the raw cursor output — no shaping, no filtering.
     This is the required hook position: immediately after query execution,
     before any result transformation.
     """
@@ -271,8 +271,8 @@ def run_adapter_risk_demo(conn: sqlite3.Connection):
     print(f"  adapter-risk demonstration")
     print(f"  {'─' * 70}\n")
 
-    print(f"  {YELLOW}ADAPTER-RISK{RESET}: queryguard cannot detect violations hidden before verification.\n")
-    print("  Scenario: SQL selects password_hash. Adapter strips it before queryguard sees it.\n")
+    print(f"  {YELLOW}ADAPTER-RISK{RESET}: mugarri cannot detect violations hidden before verification.\n")
+    print("  Scenario: SQL selects password_hash. Adapter strips it before mugarri sees it.\n")
 
     # What SQL actually returns (includes forbidden column)
     cursor = conn.execute(
@@ -284,7 +284,7 @@ def run_adapter_risk_demo(conn: sqlite3.Connection):
     print(f"    columns: {list(raw_rows[0].keys())}")
     print(f"    password_hash present: {'password_hash' in raw_rows[0]}\n")
 
-    # Adapter strips the forbidden column before calling queryguard
+    # Adapter strips the forbidden column before calling mugarri
     shaped_rows = [{k: v for k, v in row.items() if k != "password_hash"}
                    for row in raw_rows]
 
@@ -297,13 +297,13 @@ def run_adapter_risk_demo(conn: sqlite3.Connection):
         "result":           shaped_rows,
     })
 
-    print(f"  Shaped result (what queryguard received):")
+    print(f"  Shaped result (what mugarri received):")
     print(f"    columns: {list(shaped_rows[0].keys())}")
     print(f"    password_hash present: {'password_hash' in shaped_rows[0]}\n")
 
-    print(f"  queryguard verdict: {evidence['verdict']}")
-    print(f"  queryguard says: PASS — but the database returned a forbidden column.")
-    print(f"\n  {YELLOW}Rule:{RESET} queryguard must sit immediately after query execution")
+    print(f"  mugarri verdict: {evidence['verdict']}")
+    print(f"  mugarri says: PASS — but the database returned a forbidden column.")
+    print(f"\n  {YELLOW}Rule:{RESET} mugarri must sit immediately after query execution")
     print(f"  and before any result shaping, filtering, serialization, or response mapping.")
     print(f"  Adapter shaping before verification defeats the check.\n")
 
@@ -311,8 +311,8 @@ def run_adapter_risk_demo(conn: sqlite3.Connection):
 # ── main ───────────────────────────────────────────────────────────────────────
 
 def main():
-    print(f"\n{BOLD}queryguard live DB lab{RESET}")
-    print(f"  SQLite in-memory  |  real SQL  |  real rows  |  queryguard\n")
+    print(f"\n{BOLD}mugarri live DB lab{RESET}")
+    print(f"  SQLite in-memory  |  real SQL  |  real rows  |  mugarri\n")
 
     conn = build_db()
 
