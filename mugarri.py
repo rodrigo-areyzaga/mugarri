@@ -1,9 +1,9 @@
 """
-mugarri v0.1
+queryguard v0.1
 One claim: given a contract, runtime context, and a flat result set,
 did the result stay within declared cardinality, field, and row-value constraints?
 
-Single-file. Zero external dependencies. Run with: python mugarri.py
+Single-file. Zero external dependencies. Run with: python queryguard.py
 """
 
 import hashlib
@@ -25,12 +25,22 @@ UUID_RE = re.compile(
     re.IGNORECASE,
 )
 
-VALID_OPERATORS = {"equals", "in", "not_null", "matches_type"}
+VALID_OPERATORS = {"equals", "in", "not_null", "matches_type", "equals_field"}
 VALID_TYPES     = {"string", "integer", "uuid"}
 
 # JSON-domain walk limits
 _MAX_JSON_DEPTH = 64
-_MAX_JSON_NODES = 10_000
+_MAX_JSON_NODES = 1_000_000
+# _MAX_JSON_NODES was originally 10,000, calibrated far below realistic
+# legitimate data. The walk is iterative (stack-based, not recursive), so
+# width poses no stack-overflow risk — it only costs wall-clock time,
+# roughly linear (500,000 nodes measured at ~400ms). The actual protections
+# against pathological input are _MAX_JSON_DEPTH (unchanged) and cycle
+# detection (unchanged, independent of node count entirely). This cap's
+# only remaining purpose is bounding total processing time for one check;
+# 1,000,000 keeps that bound generous for realistic large payloads
+# (wide result sets, large permission lists in session/params) while still
+# rejecting genuinely absurd ones in a bounded amount of time.
 
 # ── contracts ─────────────────────────────────────────────────────────────────
 
@@ -117,6 +127,61 @@ _IN_CONTRACT = {
     },
 }
 
+# equals_field test contract: two tenant-owned fields that must agree within
+# one observed row. Generic capability — the fields could just as easily be
+# order.customer_id and shipping_address.customer_id.
+_EQUALS_FIELD_CONTRACT = {
+    "id": "equals_field_test", "version": "0.1.0", "operation": "read",
+    "description": "field-to-field consistency test contract",
+    "result": {
+        "cardinality": {"min_rows": 0},
+        "fields": {
+            "allowed":  ["invoice_tenant_id", "account_tenant_id"],
+            "required": ["invoice_tenant_id", "account_tenant_id"],
+        },
+        "row_constraints": {"required": [
+            {"field": "account_tenant_id", "operator": "equals_field",
+             "other_field": "invoice_tenant_id"},
+        ]},
+    },
+}
+
+# Known-limitation contract: demonstrates that equals_field verifies value
+# equality, not column provenance. See ADVER-45/46 and the schema doc's
+# "What this is not" section.
+_TENANT_JOIN_CONTRACT = {
+    "id": "tenant_join_consistency", "version": "0.1.0", "operation": "read",
+    "description": "invoice-account tenant consistency, projection laundering demo",
+    "result": {
+        "cardinality": {"min_rows": 0},
+        "fields": {
+            "allowed": ["invoice_id", "invoice_tenant_id", "account_id",
+                        "account_tenant_id", "amount"],
+        },
+        "row_constraints": {"required": [
+            {"field": "invoice_tenant_id", "operator": "equals",
+             "value_from": "session.tenant_id"},
+            {"field": "account_tenant_id", "operator": "equals_field",
+             "other_field": "invoice_tenant_id"},
+        ]},
+    },
+}
+
+_IN_EVIDENCE_CONTRACT = {
+    "id": "in_evidence_test", "version": "0.1.0", "operation": "read",
+    "description": "in-operator evidence-size regression contract",
+    "result": {
+        "cardinality": {"min_rows": 0},
+        "fields": {"allowed": ["customer_id"]},
+        "row_constraints": {"required": [
+            {"field": "customer_id", "operator": "in",
+             "value_from": "session.allowed_ids"},
+        ]},
+    },
+}
+_in_evidence_allowed_ids = [f"allowed_{i}" for i in range(200)]
+_in_evidence_rows = [{"customer_id": f"outside_{i}"} for i in range(20)]
+
 # Adversarial batch 4: deeply nested value (70 levels > MAX_JSON_DEPTH=64)
 _deep = "x"
 for _ in range(70):
@@ -131,6 +196,14 @@ _shared_row: dict = {
     "id": 101, "customer_id": 10, "status": "delivered",
     "total": 49.99, "created_at": "2024-03-01", "updated_at": "2024-03-02",
 }
+
+# A row containing a genuine self-reference — the pathological case that
+# per-row cycle detection must still catch after the node-count fix.
+_cyclic_row: dict = {
+    "id": 102, "customer_id": 10, "status": "delivered", "total": 49.99,
+    "created_at": "2024-03-01", "updated_at": None,
+}
+_cyclic_row["updated_at"] = [_cyclic_row]
 
 # ── test cases ────────────────────────────────────────────────────────────────
 # _raw_contract: bypasses CONTRACTS lookup — test-only adversarial path.
@@ -857,7 +930,7 @@ CASES = [
     },
 
     # ADVER-43: duplicate authorized rows — PASS (known v0.1 limitation)
-    # mugarri does not enforce row uniqueness. Every row satisfies customer_id ==
+    # queryguard does not enforce row uniqueness. Every row satisfies customer_id ==
     # session.user_id, so all rows pass regardless of repetition. Detection requires
     # a cardinality constraint (max_rows) or a v0.2 uniqueness primitive (unique_by).
     {
@@ -875,19 +948,483 @@ CASES = [
         ],
     },
 
-    # ADVER-44: shared Python row object identity triggers shared-reference detection
-    # SQLite cursor conversion always produces independent dicts, so this only affects
-    # programmatically constructed inputs. The reason string now correctly says
-    # "cycle or shared reference" rather than "cycle".
+    # ADVER-44: shared Python row object identity across DIFFERENT rows.
+    # Cycle/shared-reference detection is now scoped per-row (see the
+    # node-count fix below), since rows are checked independently. Two
+    # different rows happening to be the same Python object is therefore
+    # no longer flagged as a structural anomaly — it is now subsumed by
+    # the already-documented row-uniqueness limitation (ADVER-43):
+    # mugarri does not enforce row uniqueness, and two identical rows,
+    # whether by value or by object identity, both pass for the same
+    # reason. SQLite cursor conversion always produces independent dicts
+    # regardless, so this only ever affects programmatically constructed
+    # inputs.
     {
-        "case_name": "ADVER-44: shared row object identity → input_json_domain UNKNOWN",
-        "expected_verdict": UNKNOWN, "expected_checks": ["input_json_domain"],
+        "case_name": "ADVER-44: shared row object identity across rows now PASSes (subsumed by row-uniqueness limitation)",
+        "expected_verdict": PASS, "expected_checks": [],
         "contract_id": "order_list_by_user", "contract_version": "0.1.0",
         "params": {}, "session": {"user_id": 10},
         "result": [_shared_row, _shared_row],  # same Python object, not deep copies
     },
-]
+    # ADVER-44b: a genuine WITHIN-ROW cycle must still be caught. This is
+    # the actual pathological case the check exists for — a value that
+    # references itself has no valid JSON representation regardless of
+    # how many other rows are present. Scoping to per-row does not weaken
+    # this; it is caught on the pathological row's own budget.
+    {
+        "case_name": "ADVER-44b: within-row cyclic self-reference is still caught",
+        "expected_verdict": UNKNOWN, "expected_checks": ["input_json_domain"],
+        "contract_id": "order_list_by_user", "contract_version": "0.1.0",
+        "params": {}, "session": {"user_id": 10},
+        "result": [_cyclic_row],
+    },
 
+    # ── adversarial batch 6: equals_field operator ─────────────────────────────
+    # Field-to-field comparison within one observed row. Generic capability,
+    # not tenant-specific — tenant consistency is one use case among many.
+
+    {
+        "case_name": "EQF-01: clean match",
+        "expected_verdict": PASS, "expected_checks": [],
+        "_raw_contract": _EQUALS_FIELD_CONTRACT,
+        "contract_id": "equals_field_test", "contract_version": "0.1.0",
+        "params": {}, "session": {},
+        "result": [{"invoice_tenant_id": "tenant_1", "account_tenant_id": "tenant_1"}],
+    },
+    {
+        "case_name": "EQF-02: mismatch — the core case this operator exists for",
+        "expected_verdict": FAIL, "expected_checks": ["row_constraints"],
+        "_raw_contract": _EQUALS_FIELD_CONTRACT,
+        "contract_id": "equals_field_test", "contract_version": "0.1.0",
+        "params": {}, "session": {},
+        "result": [{"invoice_tenant_id": "tenant_1", "account_tenant_id": "tenant_2"}],
+    },
+    {
+        "case_name": "EQF-03: primary field absent from row",
+        "expected_verdict": FAIL, "expected_checks": ["required_fields", "row_constraints"],
+        "_raw_contract": _EQUALS_FIELD_CONTRACT,
+        "contract_id": "equals_field_test", "contract_version": "0.1.0",
+        "params": {}, "session": {},
+        "result": [{"invoice_tenant_id": "tenant_1"}],
+    },
+    {
+        "case_name": "EQF-04: other_field absent from row",
+        "expected_verdict": FAIL, "expected_checks": ["required_fields", "row_constraints"],
+        "_raw_contract": _EQUALS_FIELD_CONTRACT,
+        "contract_id": "equals_field_test", "contract_version": "0.1.0",
+        "params": {}, "session": {},
+        "result": [{"account_tenant_id": "tenant_1"}],
+    },
+    {
+        "case_name": "EQF-05: both fields null — FAIL via existing null short-circuit",
+        "expected_verdict": FAIL, "expected_checks": ["row_constraints"],
+        "_raw_contract": _EQUALS_FIELD_CONTRACT,
+        "contract_id": "equals_field_test", "contract_version": "0.1.0",
+        "params": {}, "session": {},
+        "result": [{"invoice_tenant_id": None, "account_tenant_id": None}],
+    },
+    {
+        "case_name": "EQF-06: nested value in the primary field",
+        "expected_verdict": UNKNOWN, "expected_checks": ["nested_value", "row_constraints"],
+        "_raw_contract": _EQUALS_FIELD_CONTRACT,
+        "contract_id": "equals_field_test", "contract_version": "0.1.0",
+        "params": {}, "session": {},
+        "result": [{"invoice_tenant_id": "tenant_1", "account_tenant_id": {"id": "tenant_1"}}],
+    },
+    {
+        "case_name": "EQF-07: nested value in other_field specifically",
+        "expected_verdict": UNKNOWN, "expected_checks": ["nested_value", "row_constraints"],
+        "_raw_contract": _EQUALS_FIELD_CONTRACT,
+        "contract_id": "equals_field_test", "contract_version": "0.1.0",
+        "params": {}, "session": {},
+        "result": [{"invoice_tenant_id": {"nested": True}, "account_tenant_id": "tenant_1"}],
+    },
+    {
+        "case_name": "EQF-08: contract validation — self-reference rejected",
+        "expected_verdict": UNKNOWN, "expected_checks": ["contract_valid"],
+        "_raw_contract": {
+            "id": "equals_field_test", "version": "0.1.0", "operation": "read",
+            "description": "x",
+            "result": {
+                "cardinality": {"min_rows": 0},
+                "fields": {"allowed": ["invoice_tenant_id", "account_tenant_id"]},
+                "row_constraints": {"required": [
+                    {"field": "invoice_tenant_id", "operator": "equals_field",
+                     "other_field": "invoice_tenant_id"},
+                ]},
+            },
+        },
+        "contract_id": "equals_field_test", "contract_version": "0.1.0",
+        "params": {}, "session": {},
+        "result": [],
+    },
+    {
+        "case_name": "EQF-09: contract validation — other_field not in fields.allowed",
+        "expected_verdict": UNKNOWN, "expected_checks": ["contract_valid"],
+        "_raw_contract": {
+            "id": "equals_field_test", "version": "0.1.0", "operation": "read",
+            "description": "x",
+            "result": {
+                "cardinality": {"min_rows": 0},
+                "fields": {"allowed": ["invoice_tenant_id", "account_tenant_id"]},
+                "row_constraints": {"required": [
+                    {"field": "account_tenant_id", "operator": "equals_field",
+                     "other_field": "internal_account_ref"},
+                ]},
+            },
+        },
+        "contract_id": "equals_field_test", "contract_version": "0.1.0",
+        "params": {}, "session": {},
+        "result": [],
+    },
+    {
+        "case_name": "EQF-10: contract validation — missing other_field key entirely",
+        "expected_verdict": UNKNOWN, "expected_checks": ["contract_valid"],
+        "_raw_contract": {
+            "id": "equals_field_test", "version": "0.1.0", "operation": "read",
+            "description": "x",
+            "result": {
+                "cardinality": {"min_rows": 0},
+                "fields": {"allowed": ["invoice_tenant_id", "account_tenant_id"]},
+                "row_constraints": {"required": [
+                    {"field": "account_tenant_id", "operator": "equals_field"},
+                ]},
+            },
+        },
+        "contract_id": "equals_field_test", "contract_version": "0.1.0",
+        "params": {}, "session": {},
+        "result": [],
+    },
+    {
+        "case_name": "EQF-11: type coercion consistency — int vs string",
+        "expected_verdict": PASS, "expected_checks": [],
+        "_raw_contract": _EQUALS_FIELD_CONTRACT,
+        "contract_id": "equals_field_test", "contract_version": "0.1.0",
+        "params": {}, "session": {},
+        "result": [{"invoice_tenant_id": 1, "account_tenant_id": "1"}],
+    },
+
+    # ADVER-45/46: projection laundering — known v0.1 limitation.
+    # equals_field verifies that two observed values are equal. It does not
+    # verify that either value actually originated from the column its name
+    # implies. A query that aliases the wrong column can satisfy the contract
+    # even though the underlying joined resource does not really match.
+    {
+        "case_name": "ADVER-45: projection-laundered tenant field — PASS known limitation",
+        "expected_verdict": PASS, "expected_checks": [],
+        "_raw_contract": _TENANT_JOIN_CONTRACT,
+        "contract_id": "tenant_join_consistency", "contract_version": "0.1.0",
+        "params": {}, "session": {"tenant_id": "tenant_A"},
+        "result": [{
+            "invoice_id": "inv_A_100", "invoice_tenant_id": "tenant_A",
+            "account_id": "acct_B_999", "account_tenant_id": "tenant_A",
+            "amount": 1200,
+        }],
+    },
+    {
+        "case_name": "ADVER-46: honestly projected tenant mismatch — FAIL, control for ADVER-45",
+        "expected_verdict": FAIL, "expected_checks": ["row_constraints"],
+        "_raw_contract": _TENANT_JOIN_CONTRACT,
+        "contract_id": "tenant_join_consistency", "contract_version": "0.1.0",
+        "params": {}, "session": {"tenant_id": "tenant_A"},
+        "result": [{
+            "invoice_id": "inv_A_100", "invoice_tenant_id": "tenant_A",
+            "account_id": "acct_B_999", "account_tenant_id": "tenant_B",
+            "amount": 1200,
+        }],
+    },
+
+    # ADVER-47/48/49/50/51: malformed-contract type confusion.
+    # validate_contract() previously assumed several nested contract sections
+    # were dicts before confirming it, and assumed operator was hashable
+    # before testing set membership. A JSON-valid but wrongly-typed contract
+    # section crashed the process instead of producing structured UNKNOWN.
+    # Fixed with explicit type guards. These cases lock the fix in place.
+    {
+        "case_name": "ADVER-47: result.cardinality is a list, not an object",
+        "expected_verdict": UNKNOWN, "expected_checks": ["contract_valid"],
+        "_raw_contract": {
+            "id": "malformed_cardinality", "version": "0.1.0", "operation": "read",
+            "description": "x",
+            "result": {"cardinality": [], "fields": {"allowed": ["id"]}},
+        },
+        "contract_id": "malformed_cardinality", "contract_version": "0.1.0",
+        "params": {}, "session": {}, "result": [],
+    },
+    {
+        "case_name": "ADVER-48: result.fields is a list, not an object",
+        "expected_verdict": UNKNOWN, "expected_checks": ["contract_valid"],
+        "_raw_contract": {
+            "id": "malformed_fields", "version": "0.1.0", "operation": "read",
+            "description": "x",
+            "result": {"cardinality": {}, "fields": []},
+        },
+        "contract_id": "malformed_fields", "contract_version": "0.1.0",
+        "params": {}, "session": {}, "result": [],
+    },
+    {
+        "case_name": "ADVER-49: result.row_constraints is a list, not an object",
+        "expected_verdict": UNKNOWN, "expected_checks": ["contract_valid"],
+        "_raw_contract": {
+            "id": "malformed_row_constraints", "version": "0.1.0", "operation": "read",
+            "description": "x",
+            "result": {"cardinality": {}, "fields": {"allowed": ["id"]},
+                       "row_constraints": []},
+        },
+        "contract_id": "malformed_row_constraints", "contract_version": "0.1.0",
+        "params": {}, "session": {}, "result": [],
+    },
+    {
+        "case_name": "ADVER-50: constraint operator is a non-empty list (unhashable)",
+        "expected_verdict": UNKNOWN, "expected_checks": ["contract_valid"],
+        "_raw_contract": {
+            "id": "malformed_operator_list", "version": "0.1.0", "operation": "read",
+            "description": "x",
+            "result": {
+                "cardinality": {}, "fields": {"allowed": ["id"]},
+                "row_constraints": {"required": [
+                    {"field": "id", "operator": ["equals"], "value_from": "params.id"},
+                ]},
+            },
+        },
+        "contract_id": "malformed_operator_list", "contract_version": "0.1.0",
+        "params": {"id": 1}, "session": {}, "result": [],
+    },
+    {
+        "case_name": "ADVER-51: constraint operator is a non-empty dict (unhashable)",
+        "expected_verdict": UNKNOWN, "expected_checks": ["contract_valid"],
+        "_raw_contract": {
+            "id": "malformed_operator_dict", "version": "0.1.0", "operation": "read",
+            "description": "x",
+            "result": {
+                "cardinality": {}, "fields": {"allowed": ["id"]},
+                "row_constraints": {"required": [
+                    {"field": "id", "operator": {"x": "equals"}, "value_from": "params.id"},
+                ]},
+            },
+        },
+        "contract_id": "malformed_operator_dict", "contract_version": "0.1.0",
+        "params": {"id": 1}, "session": {}, "result": [],
+    },
+
+    # ADVER-52 through 57: explicit null in optional schema sections.
+    # These previously bypassed validation entirely because validation logic
+    # checked `if val is not None` to decide whether to run type checks —
+    # meaning a key explicitly present with value null was silently treated
+    # the same as an absent key, skipping validation, then crashing at
+    # runtime where the missing default-substitution actually mattered.
+    # Absent and explicit-null are now distinguished throughout.
+    {
+        "case_name": "ADVER-52: result.row_constraints is explicitly null",
+        "expected_verdict": UNKNOWN, "expected_checks": ["contract_valid"],
+        "_raw_contract": {
+            "id": "null_row_constraints", "version": "0.1.0", "operation": "read",
+            "description": "x",
+            "result": {"fields": {"allowed": ["id"]}, "row_constraints": None},
+        },
+        "contract_id": "null_row_constraints", "contract_version": "0.1.0",
+        "params": {}, "session": {}, "result": [{"id": 5}],
+    },
+    {
+        "case_name": "ADVER-53: fields.required is explicitly null",
+        "expected_verdict": UNKNOWN, "expected_checks": ["contract_valid"],
+        "_raw_contract": {
+            "id": "null_required", "version": "0.1.0", "operation": "read",
+            "description": "x",
+            "result": {"fields": {"allowed": ["id"], "required": None}},
+        },
+        "contract_id": "null_required", "contract_version": "0.1.0",
+        "params": {}, "session": {}, "result": [{"id": 5}],
+    },
+    {
+        "case_name": "ADVER-54: fields.forbidden is explicitly null",
+        "expected_verdict": UNKNOWN, "expected_checks": ["contract_valid"],
+        "_raw_contract": {
+            "id": "null_forbidden", "version": "0.1.0", "operation": "read",
+            "description": "x",
+            "result": {"fields": {"allowed": ["id"], "forbidden": None}},
+        },
+        "contract_id": "null_forbidden", "contract_version": "0.1.0",
+        "params": {}, "session": {}, "result": [{"id": 5}],
+    },
+    {
+        "case_name": "ADVER-55: cardinality.min_rows is explicitly null",
+        "expected_verdict": UNKNOWN, "expected_checks": ["contract_valid"],
+        "_raw_contract": {
+            "id": "null_min_rows", "version": "0.1.0", "operation": "read",
+            "description": "x",
+            "result": {"cardinality": {"min_rows": None}, "fields": {"allowed": ["id"]}},
+        },
+        "contract_id": "null_min_rows", "contract_version": "0.1.0",
+        "params": {}, "session": {}, "result": [{"id": 5}],
+    },
+    {
+        "case_name": "ADVER-56: exact_rows contradicts min_rows",
+        "expected_verdict": UNKNOWN, "expected_checks": ["contract_valid"],
+        "_raw_contract": {
+            "id": "exact_vs_min", "version": "0.1.0", "operation": "read",
+            "description": "x",
+            "result": {
+                "cardinality": {"exact_rows": 1, "min_rows": 2},
+                "fields": {"allowed": ["id"]},
+            },
+        },
+        "contract_id": "exact_vs_min", "contract_version": "0.1.0",
+        "params": {}, "session": {}, "result": [{"id": 5}],
+    },
+    {
+        "case_name": "ADVER-57: exact_rows contradicts max_rows",
+        "expected_verdict": UNKNOWN, "expected_checks": ["contract_valid"],
+        "_raw_contract": {
+            "id": "exact_vs_max", "version": "0.1.0", "operation": "read",
+            "description": "x",
+            "result": {
+                "cardinality": {"exact_rows": 1, "max_rows": 0},
+                "fields": {"allowed": ["id"]},
+            },
+        },
+        "contract_id": "exact_vs_max", "contract_version": "0.1.0",
+        "params": {}, "session": {}, "result": [{"id": 5}],
+    },
+
+    # ADVER-58: in-operator evidence-size regression.
+    # A failing `in` constraint previously embedded the full resolved allowed
+    # list in every failing row's finding — the same list, unchanged across
+    # rows, duplicated once per row. This is a stronger case than the general
+    # "evidence size is unbounded" limitation because it is multiplicative
+    # (rows x list size), not linear, and reachable from realistic input
+    # sizes (a permission list of a few thousand IDs is plausible in
+    # production). Unlike the general limitation, this duplication was
+    # structurally avoidable: value_from resolves once per constraint from
+    # context, not per row, so embedding it once per row added no
+    # information. Fixed by summarizing (count + small sample) instead of
+    # embedding the full list. This test locks the fix at modest scale —
+    # deliberately small enough not to be a hostile test in its own right.
+    {
+        "case_name": "ADVER-58: in-operator evidence does not duplicate the full allowed list per row",
+        "expected_verdict": FAIL, "expected_checks": ["row_constraints"],
+        "_raw_contract": _IN_EVIDENCE_CONTRACT,
+        "contract_id": "in_evidence_test", "contract_version": "0.1.0",
+        "params": {}, "session": {"allowed_ids": _in_evidence_allowed_ids},
+        "result": _in_evidence_rows,
+        "_assert_output": lambda o: (
+            all(
+                len(c.get("observed", {}).get("expected_one_of_sample", [])) <= 5
+                for c in o["checks"] if c["check"] == "row_constraints"
+            )
+            and all(
+                "expected_one_of" not in c.get("observed", {})
+                for c in o["checks"] if c["check"] == "row_constraints"
+            )
+            and all(
+                c.get("observed", {}).get("expected_one_of_count") == 200
+                for c in o["checks"] if c["check"] == "row_constraints"
+            )
+        ),
+    },
+
+    # ADVER-59: node-count-per-row regression. A completely ordinary flat
+    # result set well past the point that previously triggered a false
+    # UNKNOWN (roughly 1,400 rows for a 6-field contract) must PASS.
+    # This locks in the fix: node/depth budgets are scoped per row, not
+    # accumulated across the entire result list, since rows are checked
+    # independently and one legitimate row's cost should never combine
+    # with another's toward a cap meant for one pathological value.
+    {
+        "case_name": "ADVER-59: large ordinary result set (2000 rows) no longer falsely capped",
+        "expected_verdict": PASS, "expected_checks": [],
+        "contract_id": "order_list_by_user", "contract_version": "0.1.0",
+        "params": {}, "session": {"user_id": 10},
+        "result": [
+            {"id": i, "customer_id": 10, "status": "delivered", "total": 9.99,
+             "created_at": "2024-01-01", "updated_at": "2024-01-01"}
+            for i in range(2000)
+        ],
+    },
+
+    # ADVER-60: different invalid contract bodies must produce different
+    # contract_hash and evidence_hash values. Previously, contract_hash
+    # stayed empty for any contract that failed contract_valid, which meant
+    # evidence_hash (which includes contract_hash) could not distinguish
+    # meaningfully different malformed contracts from each other -- four
+    # distinct invalid contracts checked against the same input_data
+    # produced the identical evidence_hash, even though their validation
+    # errors were completely different. Fixed by computing contract_hash
+    # as soon as contract identity is confirmed, before contract_valid
+    # runs, so an invalid contract still carries a real, distinguishing
+    # hash of the exact body that was submitted.
+    {
+        "case_name": "ADVER-62: in-operator performance fix preserves exact evidence shape at scale",
+        "expected_verdict": FAIL, "expected_checks": ["row_constraints"],
+        "contract_id": "order_list_by_user", "contract_version": "0.1.0",
+        "params": {}, "session": {"allowed_ids": [f"id_{i}" for i in range(20000)]},
+        "result": [{"id": 1, "customer_id": "not_in_list", "status": "delivered",
+                     "total": 9.99, "created_at": "2024-01-01", "updated_at": "2024-01-01"}],
+        "_raw_contract": {
+            "id": "order_list_by_user", "version": "0.1.0", "operation": "read",
+            "description": "x",
+            "result": {
+                "cardinality": {"min_rows": 0},
+                "fields": {"allowed": ["id", "customer_id", "status", "total",
+                                       "created_at", "updated_at"]},
+                "row_constraints": {"required": [
+                    {"field": "customer_id", "operator": "in", "value_from": "session.allowed_ids"},
+                ]},
+            },
+        },
+        "_assert_output": lambda o: (
+            all(
+                c.get("observed", {}).get("expected_one_of_count") == 20000
+                and len(c.get("observed", {}).get("expected_one_of_sample", [])) <= 5
+                and "expected_one_of" not in c.get("observed", {})
+                for c in o["checks"] if c["check"] == "row_constraints"
+            )
+        ),
+    },
+
+    {
+        "case_name": "ADVER-61: large legitimate session list no longer falsely capped",
+        "expected_verdict": PASS, "expected_checks": [],
+        "contract_id": "user_profile_lookup", "contract_version": "0.1.0",
+        "params": {"user_id": 5},
+        "session": {"allowed_tenant_ids": [f"tenant_{i}" for i in range(50000)]},
+        "result": [{"id": 5, "name": "Alice", "email": "alice@example.com",
+                     "avatar_url": None, "created_at": "2024-01-01"}],
+    },
+
+    {
+        "case_name": "ADVER-60: distinct invalid contracts produce distinct contract_hash and evidence_hash",
+        "expected_verdict": UNKNOWN, "expected_checks": ["contract_valid"],
+        "_raw_contract": {
+            "id": "hash_aliasing_a", "version": "0.1.0", "operation": "read",
+            "description": "x",
+            "result": {"fields": {"allowed": ["id"]}, "cardinality": {"min_rows": None}},
+        },
+        "contract_id": "hash_aliasing_a", "contract_version": "0.1.0",
+        "params": {}, "session": {}, "result": [],
+        "_assert_output": lambda o: (
+            o["contract_hash"] != ""
+            and o["contract_hash"] != run_check(
+                {
+                    "id": "hash_aliasing_a", "version": "0.1.0", "operation": "read",
+                    "description": "x",
+                    "result": {"fields": {"allowed": ["id"]}, "row_constraints": None},
+                },
+                {"contract_id": "hash_aliasing_a", "contract_version": "0.1.0",
+                 "params": {}, "session": {}, "result": []},
+            )["contract_hash"]
+            and o["evidence_hash"] != run_check(
+                {
+                    "id": "hash_aliasing_a", "version": "0.1.0", "operation": "read",
+                    "description": "x",
+                    "result": {"fields": {"allowed": ["id"]}, "row_constraints": None},
+                },
+                {"contract_id": "hash_aliasing_a", "contract_version": "0.1.0",
+                 "params": {}, "session": {}, "result": []},
+            )["evidence_hash"]
+        ),
+    },
+]
 DOC_COUNT = 15
 
 # ── helpers ───────────────────────────────────────────────────────────────────
@@ -907,6 +1444,33 @@ def is_comparable_scalar(value: Any) -> bool:
     return False
 
 
+def is_json_domain_result(result: Any) -> tuple[bool, str]:
+    """
+    Same guarantee as is_json_domain, but treats a top-level list as a set
+    of independent rows rather than one combined structure.
+
+    Rows are mugarri's atomic flat unit by design — the node/depth caps
+    exist to stop one pathologically deep or cyclic VALUE, not to cap the
+    total row count of an otherwise ordinary result set. Checking the
+    entire result list as one structure meant node counts accumulated
+    across all rows combined, so a completely ordinary flat result set
+    of roughly 1,400+ rows would exceed the cap meant for pathological
+    single values and produce a false UNKNOWN on legitimate data.
+
+    A single pathological row (a cyclic self-reference, or one field
+    nested past the depth limit) is still caught, independently, on its
+    own budget. If result is not a list, it is checked as one value,
+    same as before.
+    """
+    if not isinstance(result, list):
+        return is_json_domain(result)
+    for i, row in enumerate(result):
+        valid, reason = is_json_domain(row)
+        if not valid:
+            return False, f"row {i}: {reason}"
+    return True, ""
+
+
 def is_json_domain(value: Any) -> tuple[bool, str]:
     """
     Bounded iterative JSON-domain validation. No recursion.
@@ -915,7 +1479,8 @@ def is_json_domain(value: Any) -> tuple[bool, str]:
 
     Limits enforced:
       _MAX_JSON_DEPTH = 64   — nesting depth per value
-      _MAX_JSON_NODES = 10000 — total nodes walked
+      _MAX_JSON_NODES = 1,000,000 — total nodes walked (per row for result;
+        whole structure for params/session)
       cycle detection by object id (for dict and list)
     """
     seen_ids: set[int] = set()
@@ -960,6 +1525,27 @@ def is_json_domain(value: Any) -> tuple[bool, str]:
     return True, ""
 
 
+def _safe_for_evidence(value: Any) -> Any:
+    """
+    Return value unchanged if it is JSON-domain-safe; otherwise return a
+    safe type-descriptor placeholder.
+
+    Several evidence fields — the embedded context, and the observed
+    contract identity on a contract_exists mismatch — can be populated
+    before input_json_domain has run or before a contract has been
+    validated at all. Without this guard, a raw non-serializable value
+    (bytes, a cyclic structure, NaN) could make the emitted evidence
+    itself fail to serialize as JSON, even though the checker never
+    crashed and always returned a verdict. Evidence must always be safe
+    to serialize; this makes that guarantee unconditional rather than
+    dependent on which check happened to fire.
+    """
+    valid, _ = is_json_domain(value)
+    if valid:
+        return value
+    return {"json_serializable": False, "type": type(value).__name__}
+
+
 def _hash_contract(contract: dict) -> str:
     """
     Canonical SHA-256 of the full contract body.
@@ -1000,13 +1586,22 @@ def validate_contract(contract: dict) -> list[str]:
 
     # Cardinality
     cardinality = result.get("cardinality", {})
+    if not isinstance(cardinality, dict):
+        errors.append("result.cardinality must be an object")
+        cardinality = {}
     min_r = cardinality.get("min_rows")
     max_r = cardinality.get("max_rows")
-    for key, val in [("min_rows", min_r), ("max_rows", max_r),
-                     ("exact_rows", cardinality.get("exact_rows"))]:
-        if val is not None:
+    exact_r = cardinality.get("exact_rows")
+
+    for key, val in [("min_rows", min_r), ("max_rows", max_r), ("exact_rows", exact_r)]:
+        if key in cardinality and val is None:
+            # Key explicitly present with null — distinct from absent, which
+            # is a valid "use default" state. Explicit null is a type error.
+            errors.append(f"cardinality.{key} must be a non-negative integer, not null")
+        elif val is not None:
             if not isinstance(val, int) or isinstance(val, bool) or val < 0:
                 errors.append(f"cardinality.{key} must be a non-negative integer")
+
     if (isinstance(min_r, int) and not isinstance(min_r, bool)
             and isinstance(max_r, int) and not isinstance(max_r, bool)
             and min_r > max_r):
@@ -1014,8 +1609,23 @@ def validate_contract(contract: dict) -> list[str]:
             f"cardinality.min_rows ({min_r}) must be <= max_rows ({max_r})"
         )
 
+    if isinstance(exact_r, int) and not isinstance(exact_r, bool):
+        if (isinstance(min_r, int) and not isinstance(min_r, bool)
+                and exact_r < min_r):
+            errors.append(
+                f"cardinality.exact_rows ({exact_r}) must be >= min_rows ({min_r})"
+            )
+        if (isinstance(max_r, int) and not isinstance(max_r, bool)
+                and exact_r > max_r):
+            errors.append(
+                f"cardinality.exact_rows ({exact_r}) must be <= max_rows ({max_r})"
+            )
+
     # Fields
-    fields    = result.get("fields", {})
+    fields = result.get("fields", {})
+    if not isinstance(fields, dict):
+        errors.append("result.fields must be an object")
+        fields = {}
     allowed   = fields.get("allowed")
     allowed_ok = isinstance(allowed, list) and bool(allowed)
 
@@ -1032,7 +1642,9 @@ def validate_contract(contract: dict) -> list[str]:
 
     for fname in ("required", "forbidden"):
         fval = fields.get(fname)
-        if fval is not None:
+        if fname in fields and fval is None:
+            errors.append(f"fields.{fname} must be a list, not null")
+        elif fval is not None:
             if not isinstance(fval, list):
                 errors.append(f"fields.{fname} must be a list")
             elif not all(isinstance(x, str) and x for x in fval):
@@ -1059,6 +1671,12 @@ def validate_contract(contract: dict) -> list[str]:
 
     # Row constraints
     rc = result.get("row_constraints", {})
+    if "row_constraints" in result and rc is None:
+        errors.append("result.row_constraints must be an object, not null")
+        rc = {}
+    elif not isinstance(rc, dict):
+        errors.append("result.row_constraints must be an object")
+        rc = {}
     if rc:
         constraints = rc.get("required", [])
         if not isinstance(constraints, list):
@@ -1085,6 +1703,12 @@ def validate_contract(contract: dict) -> list[str]:
                 if not op:
                     errors.append(f"row_constraints.required[{i}]: missing 'operator'")
                     continue
+                if not isinstance(op, str):
+                    errors.append(
+                        f"row_constraints.required[{i}]: 'operator' must be a string, "
+                        f"got {type(op).__name__}"
+                    )
+                    continue
                 if op not in VALID_OPERATORS:
                     errors.append(
                         f"row_constraints.required[{i}]: unknown operator {op!r}"
@@ -1109,6 +1733,24 @@ def validate_contract(contract: dict) -> list[str]:
                     elif not isinstance(t, str) or t not in VALID_TYPES:
                         errors.append(
                             f"row_constraints.required[{i}]: unknown type {t!r}"
+                        )
+                if op == "equals_field":
+                    other = c.get("other_field")
+                    if other is None:
+                        errors.append(
+                            f"row_constraints.required[{i}]: operator 'equals_field' requires 'other_field'"
+                        )
+                    elif not isinstance(other, str) or not other:
+                        errors.append(
+                            f"row_constraints.required[{i}]: 'other_field' must be a non-empty string"
+                        )
+                    elif other == field:
+                        errors.append(
+                            f"row_constraints.required[{i}]: 'other_field' must not equal 'field'"
+                        )
+                    elif allowed_ok and other not in allowed_set:
+                        errors.append(
+                            f"row_constraints.required[{i}]: other_field '{other}' not in fields.allowed"
                         )
     # Contract body JSON-domain check — must be fully serializable before hashing.
     # A contract with sets, bytes, or cyclic values cannot be hash-bound in evidence.
@@ -1172,7 +1814,11 @@ def apply_operator(operator: str, field_value: Any,
             return UNKNOWN, {"reason": "field value is not comparable in v0.1"}
         if str(field_value) in [str(v) for v in expected_list]:
             return PASS, {}
-        return FAIL, {"expected_one_of": expected_list, "observed": field_value}
+        return FAIL, {
+            "expected_one_of_count": len(expected_list),
+            "expected_one_of_sample": expected_list[:5],
+            "observed": field_value,
+        }
 
     if operator == "not_null":
         if field_value is None:
@@ -1292,7 +1938,14 @@ def run_check(contract: Any, input_data: Any, mode: str = "observe") -> dict:
             "verdict":          aggregate_verdict(checks),
             "mode":             mode,
             "checks":           checks,
-            "context":          context,
+            # Sanitized at the output boundary only. The real `context`
+            # variable above is used unmodified for actual constraint
+            # resolution; this guards only what gets embedded in evidence,
+            # so a non-serializable params/session value can never make
+            # the evidence object itself fail to serialize, regardless of
+            # which check fired or how early it fired.
+            "context": {"params":  _safe_for_evidence(params),
+                        "session": _safe_for_evidence(session)},
             "short_circuited":  False,
             "checks_complete":  True,
             "evidence_hash":    evidence_hash(
@@ -1325,10 +1978,15 @@ def run_check(contract: Any, input_data: Any, mode: str = "observe") -> dict:
 
     # 4. input_json_domain — all inputs must be strict JSON (bounded iterative walk)
     domain_errors: dict[str, str] = {}
-    for label, value in [("params", params), ("session", session), ("result", result)]:
+    for label, value in [("params", params), ("session", session)]:
         valid, reason = is_json_domain(value)
         if not valid:
             domain_errors[label] = reason
+    # result is checked row-by-row: rows are independent, so one pathological
+    # row does not require capping the total row count of ordinary data.
+    valid, reason = is_json_domain_result(result)
+    if not valid:
+        domain_errors["result"] = reason
     if domain_errors:
         checks.append(finding("input_json_domain", UNKNOWN,
             expected={"strict_json": True},
@@ -1357,12 +2015,24 @@ def run_check(contract: Any, input_data: Any, mode: str = "observe") -> dict:
             expected={"contract_id": contract_id,
                       "contract_version": contract_version,
                       "operation": "read"},
-            observed={"contract_id":      contract.get("id"),
-                      "contract_version": contract.get("version"),
-                      "operation":        contract.get("operation"),
+            observed={"contract_id":      _safe_for_evidence(contract.get("id")),
+                      "contract_version": _safe_for_evidence(contract.get("version")),
+                      "operation":        _safe_for_evidence(contract.get("operation")),
                       "matched":          False}))
         return emit()
     checks.append(ok("contract_exists"))
+
+    # Contract body hash — computed as soon as we know contract is a genuine
+    # dict matching the claimed identity, before contract_valid runs. This
+    # means an invalid contract still gets a real, distinguishing hash
+    # bound into the evidence, rather than leaving evidence_hash unable to
+    # tell two different malformed contract bodies apart. _hash_contract
+    # already falls back to "sha256:unhashable" for genuinely
+    # non-serializable bodies (bytes, sets, cycles) — those remain
+    # indistinguishable from each other, but that residual case is only
+    # reachable through raw Python test fixtures, never through any real
+    # JSON-based contract source.
+    c_hash = _hash_contract(contract)
 
     # 6. contract_valid — structural and self-consistency validation
     errors = validate_contract(contract)
@@ -1372,9 +2042,6 @@ def run_check(contract: Any, input_data: Any, mode: str = "observe") -> dict:
             observed={"valid": False, "errors": errors}))
         return emit()
     checks.append(ok("contract_valid"))
-
-    # Contract body hash — set only after contract is fully validated
-    c_hash = _hash_contract(contract)
 
     # 7. result_shape — result must be a list of plain objects
     if not isinstance(result, list):
@@ -1435,6 +2102,33 @@ def run_check(contract: Any, input_data: Any, mode: str = "observe") -> dict:
     nested_u     = []
     constraint_f = []
 
+    # Precompute `in`-operator resolved sets once per constraint, not once
+    # per row. value_from resolves to the same list for every row within
+    # a single check, since context is fixed for the whole run_check call.
+    # Previously, apply_operator rebuilt the stringified list fresh on
+    # every row, making `in` cost O(rows x list_size) instead of the
+    # O(rows + list_size) this achieves. Keyed by constraint index so the
+    # row loop can look up the precomputed result for `in` constraints
+    # specifically, in the same style equals_field is already handled
+    # outside apply_operator.
+    _in_cache: dict[int, tuple[str, Any]] = {}
+    for _ci, _constraint in enumerate(row_constraints):
+        if _constraint.get("operator") != "in":
+            continue
+        _value_from = _constraint.get("value_from")
+        _resolved, _expected_list = resolve(_value_from, context)
+        if not _resolved:
+            _in_cache[_ci] = ("unresolvable",
+                              f"unresolvable context path: {_value_from}")
+        elif not isinstance(_expected_list, list):
+            _in_cache[_ci] = ("not_a_list", f"{_value_from} resolved to a non-list")
+        elif not all(is_comparable_scalar(v) for v in _expected_list):
+            _in_cache[_ci] = ("non_comparable",
+                              f"{_value_from} list contains non-comparable members "
+                              f"(null, bool, and nested objects are not comparable in v0.1)")
+        else:
+            _in_cache[_ci] = ("ok", (_expected_list, {str(v) for v in _expected_list}))
+
     for idx, row in enumerate(result):
         row_keys = set(row.keys())
 
@@ -1466,7 +2160,7 @@ def run_check(contract: Any, input_data: Any, mode: str = "observe") -> dict:
                     observed={"key": key, "value_type": type(value).__name__},
                     row_index=idx, path=f"$[{idx}].{key}"))
 
-        for constraint in row_constraints:
+        for _con_idx, constraint in enumerate(row_constraints):
             field    = constraint["field"]
             operator = constraint["operator"]
 
@@ -1485,6 +2179,105 @@ def run_check(contract: Any, input_data: Any, mode: str = "observe") -> dict:
                     observed={"field": field, "value_type": type(field_value).__name__},
                     row_index=idx, path=f"$[{idx}].{field}",
                     operator=operator))
+                continue
+
+            # equals_field compares two fields within the same row. apply_operator
+            # has no access to the row, only to a single field's value and the
+            # external context, so this operator is resolved here instead.
+            if operator == "equals_field":
+                other_field = constraint["other_field"]
+
+                if other_field not in row:
+                    constraint_f.append(finding("row_constraints", FAIL,
+                        expected={"field_present": other_field, "relationship": "equals_field"},
+                        observed={"field": other_field, "present": False, "compared_from": field},
+                        row_index=idx, path=f"$[{idx}].{other_field}",
+                        operator=operator))
+                    continue
+
+                other_value = row[other_field]
+
+                # Null short-circuit, mirroring apply_operator's existing behavior:
+                # a null constrained field is an observed violation, not an
+                # unresolvable comparison.
+                if field_value is None:
+                    constraint_f.append(finding("row_constraints", FAIL,
+                        expected={"other_field": other_field, "relationship": "equals_field"},
+                        observed={"field": field, "value": None, "reason": "field is null"},
+                        row_index=idx, path=f"$[{idx}].{field}",
+                        operator=operator))
+                    continue
+                if other_value is None:
+                    constraint_f.append(finding("row_constraints", FAIL,
+                        expected={"other_field": other_field, "relationship": "equals_field"},
+                        observed={"field": other_field, "value": None, "reason": "other_field is null"},
+                        row_index=idx, path=f"$[{idx}].{other_field}",
+                        operator=operator))
+                    continue
+
+                if isinstance(other_value, (dict, list)):
+                    constraint_f.append(finding("row_constraints", UNKNOWN,
+                        expected={"flat_value": True},
+                        observed={"field": other_field, "value_type": type(other_value).__name__},
+                        row_index=idx, path=f"$[{idx}].{other_field}",
+                        operator=operator))
+                    continue
+
+                if not is_comparable_scalar(field_value) or not is_comparable_scalar(other_value):
+                    constraint_f.append(finding("row_constraints", UNKNOWN,
+                        expected={"comparable": True, "relationship": "equals_field"},
+                        observed={"field": field, "value": field_value,
+                                  "other_field": other_field, "other_value": other_value},
+                        row_index=idx, path=f"$[{idx}].{field}",
+                        operator=operator))
+                    continue
+
+                if str(field_value) != str(other_value):
+                    constraint_f.append(finding("row_constraints", FAIL,
+                        expected={"other_field": other_field, "relationship": "equals_field"},
+                        observed={"field": field, "value": field_value,
+                                  "other_field": other_field, "other_value": other_value},
+                        row_index=idx, path=f"$[{idx}].{field}",
+                        operator=operator))
+                continue
+
+            # `in` uses a set precomputed once per constraint before the row
+            # loop (see _in_cache above), rather than resolving value_from
+            # and rebuilding the stringified allowed list on every row.
+            # Evidence shape matches exactly what apply_operator previously
+            # produced for `in` — only the lookup mechanism changed.
+            if operator == "in":
+                if field_value is None:
+                    constraint_f.append(finding("row_constraints", FAIL,
+                        expected=constraint.get("value_from", ""),
+                        observed={"field": field, "value": None, "reason": "field is null"},
+                        row_index=idx, path=f"$[{idx}].{field}", operator=operator))
+                    continue
+
+                _status, _cached = _in_cache[_con_idx]
+                if _status in ("unresolvable", "not_a_list", "non_comparable"):
+                    constraint_f.append(finding("row_constraints", UNKNOWN,
+                        expected=constraint.get("value_from", ""),
+                        observed={"field": field, "value": field_value, "reason": _cached},
+                        row_index=idx, path=f"$[{idx}].{field}", operator=operator))
+                    continue
+
+                if not is_comparable_scalar(field_value):
+                    constraint_f.append(finding("row_constraints", UNKNOWN,
+                        expected=constraint.get("value_from", ""),
+                        observed={"field": field, "value": field_value,
+                                  "reason": "field value is not comparable in v0.1"},
+                        row_index=idx, path=f"$[{idx}].{field}", operator=operator))
+                    continue
+
+                _expected_list, _allowed_set = _cached
+                if str(field_value) not in _allowed_set:
+                    constraint_f.append(finding("row_constraints", FAIL,
+                        expected=constraint.get("value_from", ""),
+                        observed={"field": field, "value": field_value,
+                                  "expected_one_of_count": len(_expected_list),
+                                  "expected_one_of_sample": _expected_list[:5]},
+                        row_index=idx, path=f"$[{idx}].{field}", operator=operator))
                 continue
 
             verdict, detail = apply_operator(operator, field_value, constraint, context)
@@ -1522,7 +2315,15 @@ _BATCHES = [
     ("adversarial batch 4: contract integrity & bounded JSON walk",
                                                              DOC_COUNT + 31, DOC_COUNT + 38),
     ("adversarial batch 5: meta-tests — invariants & known limitations",
-                                                             DOC_COUNT + 38, len(CASES)),
+                                                             DOC_COUNT + 38, DOC_COUNT + 45),
+    ("adversarial batch 6: equals_field operator + known-limitation controls",
+                                                             DOC_COUNT + 45, DOC_COUNT + 58),
+    ("adversarial batch 7: malformed-contract crash-vector hardening",
+                                                             DOC_COUNT + 58, DOC_COUNT + 62),
+    ("adversarial batch 8: explicit-null handling & exact_rows contradictions",
+                                                             DOC_COUNT + 62, DOC_COUNT + 68),
+    ("adversarial batch 9: in-operator hardening & performance, node-count fixes, hash-aliasing & evidence-safety fixes",
+                                                             DOC_COUNT + 68, len(CASES)),
 ]
 _SENTINEL = object()
 
@@ -1532,7 +2333,7 @@ def run_tests():
     failed = 0
     batch_idx = 0
 
-    print(f"\n{BOLD}mugarri v0.1 — test run{RESET}\n")
+    print(f"\n{BOLD}queryguard v0.1 — test run{RESET}\n")
 
     for i, case in enumerate(CASES):
         if batch_idx < len(_BATCHES) and i == _BATCHES[batch_idx][1]:
